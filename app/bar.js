@@ -2,7 +2,6 @@ const $ = (id) => document.getElementById(id);
 const input = $("prompt");
 const panel = $("bar");
 const wave = new Wave($("wave"));
-$("gear").append(draw("gear"));
 $("go").append(draw("mic"));
 $("stop").append(draw("stop"));
 
@@ -81,7 +80,10 @@ function refresh() {
   const idle = mode === "idle";
   const running = voice || busy || ["listening", "working"].includes(mode);
   const recording = mode === "recording";
-  panel.classList.toggle("wide", idle && (over || typed));
+  panel.classList.toggle(
+    "wide",
+    idle && (over || typed || !$("settings").hidden),
+  );
   panel.classList.toggle("listening", mode === "listening");
   panel.classList.toggle("heard", mode === "listening" && !!said);
   input.hidden = !idle;
@@ -94,6 +96,10 @@ function refresh() {
   $("rec").hidden = !recording;
   $("wave").hidden = mode !== "listening";
   $("gear").hidden = !idle || !!prefs?.wayland;
+  const open = !$("settings").hidden;
+  $("gear").replaceChildren(draw(open ? "close" : "gear"));
+  $("gear").title = tr(open ? "Close" : "Settings");
+  $("gear").setAttribute("aria-label", $("gear").title);
   $("carry").hidden = mode !== "paused";
   $("mark").hidden = !["working", "done"].includes(mode);
   $("mark").className = "st " + (mode === "done" ? "ok" : "go");
@@ -224,6 +230,7 @@ function notice({ title, text, left, right, progress }) {
 // Something to say when the bar has nothing else to show. It never covers a
 // reply, a problem or Settings, and never interrupts listening.
 let offered,
+  closing,
   settled = false;
 function offer(data = offered) {
   offered = data;
@@ -233,6 +240,8 @@ function offer(data = offered) {
   offered = undefined;
   notice(data);
   $("sheet").dataset.kind = "offer";
+  closing = data.close;
+  if (data.seen) sky.send("next", data.seen);
 }
 function fail(e) {
   notice({
@@ -305,7 +314,7 @@ function reset() {
   context = null;
   stream?.getTracks().forEach((t) => t.stop());
   stream = null;
-  voice = audioReady = busy = false;
+  voice = audioReady = busy = waiting = false;
   if (!["idle", "done", "paused"].includes(mode)) show("idle");
   refresh();
 }
@@ -420,15 +429,48 @@ async function beginVoice(automatic = false) {
     if (starting === requested) starting = undefined;
   }
 }
+// The bar was just opened. Listen, unless there's something to read first or
+// the microphone isn't allowed yet. Opening the bar never asks for that.
+let opened = false,
+  // From opening until the first words. Typing is still possible then.
+  waiting = false;
+async function listenOnOpen() {
+  if (!opened || !settled) return;
+  opened = false;
+  if (!prefs.onboarded || !prefs.configured || !prefs.autoListen) return;
+  if (!["ready", "test"].includes(prefs.permissions.mic)) return;
+  if (voice || busy || mode !== "idle" || input.value) return;
+  if (!$("settings").hidden || !$("sheet").hidden) return;
+  waiting = true;
+  await beginVoice(true);
+}
+// Typing instead of speaking goes into the bar and stops listening.
+function typeInstead(e) {
+  const paused = mode === "paused";
+  if (!waiting && !paused && !(mode === "listening" && !said)) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || [...e.key].length !== 1) return;
+  if (e.key === " " && e.target.closest?.("button")) return;
+  e.preventDefault();
+  if (paused) show("idle");
+  // After a pause the microphone can still be on.
+  if (!paused || voice) {
+    reset();
+    sky.send("stop");
+  }
+  input.value += e.key;
+  refresh();
+  input.focus();
+}
 $("stop").onclick = () => sky.send("stop");
 $("carry").onclick = () => sky.send("next", "carry");
 document.onkeydown = (e) => {
-  if (e.isComposing || e.key !== "Escape") return;
+  if (e.isComposing) return;
+  if (e.key !== "Escape") return typeInstead(e);
   if (!$("settings").hidden) settingsBack();
   else if (!$("sheet").hidden) {
     const { kind } = $("sheet").dataset;
     if (kind === "notice") sky.send("next", "dismiss");
-    if (kind === "offer") sky.send("next", "daily:later");
+    if (kind === "offer" && closing) sky.send("next", closing);
     closeSheet();
     refresh();
   } else sky.send("hide");
@@ -539,6 +581,12 @@ sky.on("ui", async (name, data) => {
     case "focus":
       if ($("settings").hidden) input.focus();
       break;
+    case "opened":
+      // Opening the bar again starts something new.
+      if (mode === "paused") show("idle");
+      opened = true;
+      listenOnOpen();
+      break;
     case "draft":
       input.value = data;
       refresh();
@@ -554,6 +602,7 @@ sky.on("ui", async (name, data) => {
     case "status":
       clearTimeout(startErrorTimer);
       if (mode === "waiting" || mode === "recording") break;
+      if (voice) waiting = false;
       show("working", data);
       break;
     case "listening":
@@ -569,6 +618,7 @@ sky.on("ui", async (name, data) => {
     }
     case "partial":
       if (mode === "listening") {
+        waiting = false;
         said = data;
         refresh();
       }
@@ -586,7 +636,9 @@ sky.on("ui", async (name, data) => {
       refresh();
       break;
     case "offer":
-      offer(data);
+      // Nothing to offer any more, for example after a rejected update.
+      if (!data && $("sheet").dataset.kind === "offer") closeSheet();
+      offer(data ?? null);
       break;
     case "update":
       // Progress stays where it is. Closing it doesn't stop the download.
