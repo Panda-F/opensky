@@ -3,6 +3,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { createRequire } = require("node:module");
+const { compileFunction } = require("node:vm");
 const { EventEmitter } = require("node:events");
 const { setImmediate: tick } = require("node:timers/promises");
 
@@ -42,13 +44,28 @@ function loadCommand(t, Client, driver = {}, cursor) {
     availableKey: () => "chatgpt",
     readKey: () => "",
     modelSettings: () => ({}),
+    slots: {},
   });
   stub("../app/codex", { Subscription: Client });
   const main = require.resolve("../app/main");
-  t.after(() => delete require.cache[main]);
-  require("../app/main");
+  // A real command must come from the bar's main frame.
+  const webContents = { mainFrame: {}, send() {} };
+  const fakeBar = {
+    webContents,
+    isDestroyed: () => false,
+    isFocused: () => false,
+  };
+  compileFunction(
+    fs.readFileSync(main, "utf8") + "\nbar=fakeBar;",
+    ["require", "__dirname", "fakeBar"],
+    { filename: main },
+  )(createRequire(main), path.dirname(main), fakeBar);
   const [command] = ipcMain.listeners("command");
-  return command;
+  return (event, input) =>
+    command(
+      { sender: webContents, senderFrame: webContents.mainFrame, ...event },
+      input,
+    );
 }
 
 test("a late typed command failure cannot stop its replacement", async (t) => {
@@ -70,9 +87,9 @@ test("a late typed command failure cannot stop its replacement", async (t) => {
     }
   }
   const command = loadCommand(t, Client);
-  const first = command(null, "Describe this picture");
+  const first = command({}, "Describe this picture");
   await tick();
-  const second = command(null, "Describe the other picture");
+  const second = command({}, "Describe the other picture");
   await tick();
   assert.equal(attempts.length, 2);
   attempts[0].reject(Error("stale"));
@@ -84,7 +101,7 @@ test("a late typed command failure cannot stop its replacement", async (t) => {
 
   // OpenAI Realtime interrupts synchronously at the start of ask().
   restartOnAsk = true;
-  const third = command(null, "Describe the last picture");
+  const third = command({}, "Describe the last picture");
   await tick();
   attempts[2].reject(Error("current after restart"));
   await third;
@@ -119,18 +136,23 @@ test("only a held Enter waits and takeover prevents dispatch", async (t) => {
   };
   const command = loadCommand(t, Client, driver, () => ({ x, y: 0 }));
   change = () => (active = "replacement-window");
-  await command(null, "Describe the first picture");
-  change = () => (x += 80);
-  await command(null, "Describe the second picture");
-  assert.deepEqual(checks, [false, true, false, true]);
+  await command({}, "Describe the first picture");
   assert.deepEqual(attempts, []);
+  // Only Linux shares one pointer with the person, so only there a moving
+  // mouse takes over.
+  const shared = process.platform === "linux";
+  change = () => (x += 80);
+  await command({}, "Describe the second picture");
+  assert.deepEqual(checks, [false, true, false, shared]);
+  assert.equal(attempts.length, shared ? 0 : 1);
+  attempts.length = 0;
 
   change = () => (held = false);
-  await command(null, "Describe the third picture");
+  await command({}, "Describe the third picture");
   // A button submit may have no foreground window as the bar blurs.
   active = null;
-  await command(null, "Describe the fourth picture");
-  assert.deepEqual(checks, [false, true, false, true, false, false]);
+  await command({}, "Describe the fourth picture");
+  assert.deepEqual(checks, [false, true, false, shared, false, false]);
   assert.deepEqual(attempts, [
     "Describe the third picture",
     "Describe the fourth picture",
@@ -153,20 +175,45 @@ test("GNOME asks to share for workflow replay only", async (t) => {
   const command = loadCommand(t, null, driver);
   const getPath = t.mock.fn(() => directory);
   require("electron").app.getPath = getPath;
-  await command(null, 'save workflow demo ["scroll down"]');
-  await command(null, "Please list workflows");
-  await command(null, "delete workflow");
+  await command({}, 'save workflow demo ["scroll down"]');
+  await command({}, "Please list workflows");
+  await command({}, "delete workflow");
   assert.equal(requests, 0);
   assert.equal(getPath.mock.callCount(), 3);
   assert.deepEqual(JSON.parse(fs.readFileSync(file)), {
     demo: ["scroll down"],
   });
 
-  await command(null, "Run workflow demo");
+  await command({}, "Run workflow demo");
   assert.equal(requests, 1);
   assert.equal(getPath.mock.callCount(), 3);
 
-  await command(null, "delete workflow demo");
+  await command({}, "delete workflow demo");
   assert.equal(requests, 1);
   assert.deepEqual(JSON.parse(fs.readFileSync(file)), {});
+});
+
+test("a different window or nested frame cannot submit a typed or browser command", async (t) => {
+  const attempted = [];
+  class Client {
+    constructor(_, callbacks) {
+      this.interrupt = callbacks.cancel;
+    }
+    async ask(text) {
+      attempted.push(text);
+    }
+  }
+  const command = loadCommand(t, Client);
+  for (const event of [
+    { sender: {} },
+    { senderFrame: {} },
+    { sender: null },
+    { senderFrame: null },
+  ]) {
+    await command(event, "Describe the screen");
+    await command(event, "browser type Search = test");
+  }
+  assert.deepEqual(attempted, []);
+  await command({}, "Describe the second screen");
+  assert.deepEqual(attempted, ["Describe the second screen"]);
 });
