@@ -340,23 +340,21 @@ function reset() {
   refresh();
 }
 async function openMicrophone(v) {
+  const audio = { echoCancellation: true, noiseSuppression: true };
   try {
     return await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-      },
+      audio: { ...audio, channelCount: 1 },
     });
   } catch (error) {
-    if (v !== version) return null;
+    // Permission and screen capture errors can also mention constraints.
+    // Only relax the mono preference if the microphone explicitly rejected it.
     if (
-      error?.name !== "OverconstrainedError" &&
-      error?.name !== "ConstraintNotSatisfiedError" &&
-      !/constraint/i.test(error?.message || "")
+      v !== version ||
+      error?.name !== "OverconstrainedError" ||
+      error.constraint !== "channelCount"
     )
       throw error;
-    return navigator.mediaDevices.getUserMedia({ audio: true });
+    return navigator.mediaDevices.getUserMedia({ audio });
   }
 }
 async function startVoice(automatic, trialId) {
@@ -366,7 +364,6 @@ async function startVoice(automatic, trialId) {
   voice = true;
   show("listening");
   const mic = await openMicrophone(v);
-  if (!mic) return;
   if (v !== version) {
     mic.getTracks().forEach((t) => t.stop());
     return;
