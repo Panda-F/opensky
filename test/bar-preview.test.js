@@ -578,73 +578,88 @@ test("the bar takes a new request after someone took over", async () => {
   assert.deepEqual(heard.sent, [["stop"]]);
 });
 
-test("voice retries with plain audio when capture constraints are rejected", async () => {
-  for (const error of [
-    Object.assign(Error("Invalid capture constraints"), {
-      name: "AbortError",
-    }),
-    Object.assign(Error("Cannot satisfy channelCount"), {
-      name: "OverconstrainedError",
-    }),
-  ]) {
+function channelCountError() {
+  return Object.assign(Error("Cannot satisfy channel count"), {
+    name: "OverconstrainedError",
+    constraint: "channelCount",
+  });
+}
+
+test("voice only relaxes the rejected mono preference, once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const retryFails of [false, true]) {
     const calls = [];
-    let stopped = 0;
-    const track = { stop: () => stopped++ };
-    const { sent, ui, submit } = loadBar({
-      getUserMedia: async (constraints) => {
-        calls.push(structuredClone(constraints));
-        if (calls.length === 1) throw error;
+    const track = { stop: t.mock.fn() };
+    const { sent, processors, ui, submit } = loadBar({
+      getUserMedia: async (request) => {
+        calls.push(structuredClone(request));
+        if (calls.length === 1 || retryFails) throw channelCountError();
         return { getAudioTracks: () => [track], getTracks: () => [track] };
       },
     });
     await submit();
-    await ui("reset");
+    const filters = { echoCancellation: true, noiseSuppression: true };
     assert.deepEqual(calls, [
-      {
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-        },
-      },
-      { audio: true },
+      { audio: { channelCount: 1, ...filters } },
+      { audio: filters },
     ]);
-    assert.deepEqual(sent, []);
-    assert.equal(stopped, 1);
+    assert.deepEqual(sent, retryFails ? [["stop"]] : []);
+    assert.equal(processors.length, retryFails ? 0 : 1);
+    await ui("reset");
+    assert.equal(track.stop.mock.callCount(), retryFails ? 0 : 1);
   }
 });
 
-test("voice does not retry plain audio on permission or missing-device errors", async (t) => {
+test("constraint wording never retries a denied, aborted or unrelated request", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  for (const name of ["NotAllowedError", "NotFoundError"]) {
-    const calls = [];
-    const { sent, submit } = loadBar({
-      getUserMedia: async (constraints) => {
-        calls.push(structuredClone(constraints));
-        throw Object.assign(Error(name), { name });
-      },
+  for (const [name, constraint] of [
+    ["NotAllowedError", "channelCount"],
+    ["NotFoundError"],
+    ["AbortError"],
+    ["NotReadableError"],
+    ["SecurityError"],
+    ["Error"],
+    ["OverconstrainedError"],
+    ["OverconstrainedError", "deviceId"],
+    ["OverconstrainedError", "echoCancellation"],
+  ]) {
+    const getUserMedia = t.mock.fn(async () => {
+      throw Object.assign(Error("Invalid capture constraints"), {
+        name,
+        constraint,
+      });
     });
+    const { sent, processors, submit } = loadBar({ getUserMedia });
     await submit();
-    assert.equal(calls.length, 1);
+    assert.equal(getUserMedia.mock.callCount(), 1, name);
+    assert.equal(processors.length, 0);
     assert.deepEqual(sent, [["stop"]]);
   }
 });
 
-test("stopping voice during a constrained microphone failure skips the fallback request", async () => {
-  const first = Promise.withResolvers();
-  const requested = Promise.withResolvers();
-  const calls = [];
-  const { ui, submit } = loadBar({
-    getUserMedia: (constraints) => {
-      calls.push(structuredClone(constraints));
-      requested.resolve();
-      return first.promise;
-    },
-  });
-  const starting = submit();
-  await requested.promise;
-  await ui("reset");
-  first.reject(Error("Invalid capture constraints"));
-  await starting;
-  assert.equal(calls.length, 1);
+test("Stop prevents a retry and releases a late retry stream", async (t) => {
+  for (const stopDuringRetry of [false, true]) {
+    const pending = Promise.withResolvers();
+    const requested = Promise.withResolvers();
+    const track = { stop: t.mock.fn() };
+    let calls = 0;
+    const { ui, submit, processors, sent } = loadBar({
+      getUserMedia: async () => {
+        calls++;
+        if (stopDuringRetry && calls === 1) throw channelCountError();
+        requested.resolve();
+        return pending.promise;
+      },
+    });
+    const starting = submit();
+    await requested.promise;
+    await ui("reset");
+    if (stopDuringRetry) pending.resolve({ getTracks: () => [track] });
+    else pending.reject(channelCountError());
+    await starting;
+    assert.equal(calls, stopDuringRetry ? 2 : 1);
+    assert.equal(track.stop.mock.callCount(), stopDuringRetry ? 1 : 0);
+    assert.equal(processors.length, 0);
+    assert.deepEqual(sent, []);
+  }
 });
